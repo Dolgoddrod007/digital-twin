@@ -1,0 +1,22 @@
+[
+  {"group": "dialogue_anonymized", "message": "Помнишь, как мы отдыхали вместе?", "search": true},
+  {"group": "dialogue_anonymized", "message": "А помнишь, как мы плавали, где ты тогда был?", "search": true},
+  {"group": "dialogue_anonymized", "message": "Но всё равно где ты был?", "history": true, "search": true},
+  {"group": "dialogue_anonymized", "message": "Как зовут маму?", "search": true},
+  {"group": "dialogue_anonymized", "message": "Напомни, когда ты купил велосипед?", "search": true},
+  {"group": "dialogue_anonymized", "message": "Почему меня назвали таким именем?", "search": true},
+  {"group": "dialogue_anonymized", "message": "Рааскажи о своем дестве", "search": true},
+  {"group": "dialogue_anonymized", "message": "Мне тебя не хватает", "search": true},
+  {"group": "synthetic", "message": "Опиши школьные годы", "search": true},
+  {"group": "synthetic", "message": "Поделись историей про работу", "search": true},
+  {"group": "synthetic", "message": "А тогда?", "history": true, "search": true},
+  {"group": "synthetic", "message": "Нет, она была врачом", "history": true, "search": true},
+  {"group": "synthetic", "message": "Что ты об этом думаешь?", "history": true, "search": true},
+  {"group": "synthetic", "message": "Привет", "search": true},
+  {"group": "synthetic", "message": "Привет! Как дела?", "search": true},
+  {"group": "synthetic", "message": "Спасибо!", "search": true},
+  {"group": "synthetic", "message": "До свидания", "search": true},
+  {"group": "synthetic", "message": "👍", "search": true},
+  {"group": "synthetic", "message": "...", "search": true},
+  {"group": "synthetic", "message": "Привет, расскажи о работе", "search": true}
+]

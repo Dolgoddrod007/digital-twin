@@ -9,7 +9,7 @@ from typing import Literal
 
 from services.core.ollama_client import get_ollama_client
 
-GriefOrientation = Literal["LO", "RO"]
+GriefOrientation = Literal["LO", "RO", "mixed", "neutral"]
 SafetyLevel = Literal["none", "ambiguous", "current", "imminent"]
 
 LOSS_ORIENTED_REFERENCE = (
@@ -84,6 +84,7 @@ class MessageAnalysis:
     orientation: GriefOrientation | None
     safety_level: SafetyLevel
     orientation_available: bool
+    emotional_only: bool = False
 
     @property
     def crisis_signal(self) -> bool:
@@ -165,31 +166,15 @@ def analyze_message(
         raise ValueError("Cannot classify an empty message")
 
     safety_level = classify_safety_level(content, history)
-    model = os.getenv("EMBED_MODEL", "qwen3-embedding:0.6b")
-    try:
-        client = get_ollama_client()
-        message_embedding = client.embeddings(model=model, prompt=content)["embedding"]
-        references = _reference_embeddings(model)
-        distances = {
-            label: _cosine_distance(message_embedding, embedding)
-            for label, embedding in references.items()
-        }
-    except Exception as error:
-        logger.error(
-            "Grief orientation unavailable; safety rules remain active (error_type=%s)",
-            type(error).__name__,
-        )
-        return MessageAnalysis(
-            orientation=None,
-            safety_level=safety_level,
-            orientation_available=False,
-        )
-
-    orientation: GriefOrientation = (
-        "LO" if distances["LO"] < distances["RO"] else "RO"
-    )
+    from services.core.nlp_analyzer import analyze_semantics
+    from services.core.natasha_features import extract_natasha_features
+    features = extract_natasha_features(content)
+    hints = ({"lemmas": features.lemmas, "negated_lemmas": features.negated_lemmas,
+              "truncated": features.truncated} if features is not None else None)
+    semantic = analyze_semantics(content, history, linguistic_hints=hints)
     return MessageAnalysis(
-        orientation=orientation,
+        orientation=semantic.orientation,
         safety_level=safety_level,
-        orientation_available=True,
+        orientation_available=semantic.orientation is not None,
+        emotional_only=semantic.emotional_only,
     )

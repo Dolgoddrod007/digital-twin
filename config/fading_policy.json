@@ -1,0 +1,29 @@
+{
+  "version": "formula-v1-experimental",
+  "fade_start_days": 3.5,
+  "maximum_days": 7,
+  "beta": 0.6,
+  "active_threshold": 0.7,
+  "farewell_threshold": 0.35,
+  "delay_min_seconds": 0,
+  "delay_max_seconds": 3600,
+  "delay_exponent": 2,
+  "metrics": {
+    "window_days": 7,
+    "max_messages": 100,
+    "minimum_messages": 3,
+    "ema_alpha": 0.25,
+    "neutral_w": 0.5,
+    "daily_weight": 0.12,
+    "future_weight": 0.12,
+    "insight_weight": 0.08,
+    "positive_weight": 0.08,
+    "negative_weight": 0.16,
+    "loss_weight": 0.08,
+    "lo_share_threshold": 0.75,
+    "lo_min_days": 2,
+    "ro_share_threshold": 0.75,
+    "avoid_days": 3,
+    "osc_min": 0.8
+  }
+}

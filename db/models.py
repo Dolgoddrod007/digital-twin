@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, Float, Integer, Text, DateTime, ForeignKey, func
+from sqlalchemy import Boolean, Column, Float, Integer, Text, DateTime, ForeignKey, UniqueConstraint, func
 from sqlalchemy.orm import declarative_base
 from pgvector.sqlalchemy import Vector
 
@@ -17,6 +17,8 @@ class TwinProfile(Base):
     availability_effective = Column(Float, nullable=False, default=1.0, server_default="1.0")
     activated_at = Column(DateTime(timezone=True))       # когда перешёл в ACTIVE
     last_interaction_at = Column(DateTime(timezone=True)) # последнее сообщение пользователя
+    # NULL keeps the previous seven-day policy; new profiles store a snapshot.
+    fading_policy_json = Column(Text)
 
 class TwinAttribute(Base):
     __tablename__ = "twin_attributes"
@@ -75,6 +77,9 @@ class OutboxMessage(Base):
     sent_at = Column(DateTime(timezone=True))
     last_error = Column(Text)
     telegram_placeholder_message_id = Column(Integer)
+    twin_id = Column(Integer, ForeignKey("twin_profiles.id", ondelete="SET NULL"))
+    is_crisis = Column(Boolean, nullable=False, default=False, server_default="false")
+    profile_bound = Column(Boolean, nullable=False, default=False, server_default="false")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -90,5 +95,79 @@ class ClientOnboarding(Base):
     previous_status = Column(Text)
     consent_version = Column(Text)
     consent_signed_at = Column(DateTime(timezone=True))
+    consented_fading_policy_json = Column(Text)
     twin_id = Column(Integer, ForeignKey("twin_profiles.id", ondelete="SET NULL"))
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class TestTwinTemplate(Base):
+    __tablename__ = "test_twin_templates"
+    key = Column(Text, primary_key=True)
+    twin_id = Column(Integer, ForeignKey("twin_profiles.id", ondelete="RESTRICT"), nullable=False, unique=True)
+    source_text = Column(Text)
+
+
+class TestTwinBinding(Base):
+    __tablename__ = "test_twin_bindings"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Text, nullable=False)
+    template_key = Column(Text, ForeignKey("test_twin_templates.key", ondelete="RESTRICT"), nullable=False)
+    twin_id = Column(Integer, ForeignKey("twin_profiles.id", ondelete="RESTRICT"), nullable=False, unique=True)
+    __table_args__ = (UniqueConstraint("user_id", "template_key", name="uq_test_twin_user_template"),)
+
+
+class TestTwinSelection(Base):
+    __tablename__ = "test_twin_selections"
+    user_id = Column(Text, primary_key=True)
+    template_key = Column(Text, nullable=True)
+
+
+class WebAccount(Base):
+    __tablename__ = "web_accounts"
+    id = Column(Integer, primary_key=True)
+    username = Column(Text, nullable=False, unique=True)
+    password_hash = Column(Text, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class WebSession(Base):
+    __tablename__ = "web_sessions"
+    id = Column(Integer, primary_key=True)
+    account_id = Column(
+        Integer,
+        ForeignKey("web_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_hash = Column(Text, nullable=False, unique=True)
+    csrf_hash = Column(Text, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class WebChatOperation(Base):
+    __tablename__ = "web_chat_operations"
+    id = Column(Integer, primary_key=True)
+    account_id = Column(
+        Integer,
+        ForeignKey("web_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    twin_id = Column(
+        Integer,
+        ForeignKey("twin_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    operation_key = Column(Text, nullable=False)
+    request_hash = Column(Text, nullable=False)
+    status = Column(Text, nullable=False, default="processing", server_default="processing")
+    answer = Column(Text)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id",
+            "twin_id",
+            "operation_key",
+            name="uq_web_chat_operation",
+        ),
+    )

@@ -10,9 +10,10 @@ from typing import Callable
 from db.connection import SessionLocal
 from db.models import ClientOnboarding, TwinAttribute, TwinMemory, TwinProfile
 from services.core.ollama_client import get_ollama_client
+from services.core.fading_policy import load_new_policy, validate_policy
 
 logger = logging.getLogger(__name__)
-CONSENT_VERSION = "messenger-onboarding-3"
+CONSENT_VERSION = "messenger-onboarding-5"
 MAX_CONVERSATION_FILE_BYTES = 20 * 1024 * 1024
 MAX_CONVERSATION_CHARACTERS = 200_000
 MAX_MEMORY_CHUNK_CHARACTERS = 800
@@ -69,6 +70,7 @@ def _action(value: str) -> str:
         "сохранить и выйти": "pause",
         "отменить загрузку": "cancel_upload",
         "отменить заполнение": "cancel",
+        "выбрать двойника": "twins",
     }.get(action, action)
 
 
@@ -177,9 +179,18 @@ def _complete_legacy_alias(
     return _chat_file_choice_reply()
 
 
-def _consent_reply() -> OnboardingReply:
+def _consent_reply(onboarding: ClientOnboarding, db) -> OnboardingReply:
+    policy = load_new_policy()
+    onboarding.consented_fading_policy_json = json.dumps(policy, ensure_ascii=False)
+    db.commit()
     return OnboardingReply(
-        GENERAL_CONSENT_TEXT,
+        GENERAL_CONSENT_TEXT + (
+            f" Максимальный срок работы нового образа — {policy['maximum_days']:g} суток; "
+            f"угасание запланировано с {policy['fade_start_days']:g}-го дня. "
+            "После завершения срока ответы образа недоступны. "
+            "Доступность рассчитывается экспериментально по времени и приблизительным "
+            "текстовым признакам; это не медицинская оценка. Продолжить?"
+        ),
         (("Согласен, продолжить", "consent_yes"), ("Не согласен", "consent_no")),
     )
 
@@ -244,20 +255,58 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
     action = _action(text)
     with SessionLocal() as db:
         onboarding = _get_or_create_session(db, user_id, channel)
+        from services.core.test_twins import (TEST_KEYS, TEST_TWINS, clear_selection,
+                                              is_test_user_allowed, select_test_twin, selected_test_twin)
+        test_allowed = is_test_user_allowed(user_id)
+        test_action = action == "twins" or action == "test_own" or action.startswith("test_select_")
+        if test_action and not test_allowed:
+            return OnboardingReply("Тестовое меню недоступно для этого аккаунта.")
+        if test_action and onboarding.consent_signed_at is None:
+            return OnboardingReply("Сначала отправьте /start и подтвердите условия использования.")
+        if test_allowed and onboarding.consent_signed_at is not None:
+            if action == "twins" or (action in {"start", "begin"} and
+                    (onboarding.twin_id is not None or selected_test_twin(db, user_id) is not None)):
+                buttons = tuple((name, "test_select_" + key) for key, name in TEST_TWINS)
+                if onboarding.twin_id is not None:
+                    buttons += (("Мой профиль", "test_own"),)
+                return OnboardingReply(
+                    "Выберите тестового двойника. Для каждого профиля сохраняется отдельная история; "
+                    "срок работы — до 7 суток с первого выбора. Чтобы переключиться, отправьте /twins.", buttons)
+            if action == "test_own":
+                if onboarding.twin_id is None:
+                    return OnboardingReply("Собственный профиль ещё не создан. Выберите тестовый профиль через /twins.")
+                clear_selection(db, user_id)
+                return OnboardingReply("Выбран ваш профиль. Чтобы снова выбрать тестовый, отправьте /twins.")
+            if action.startswith("test_select_"):
+                key = action.removeprefix("test_select_")
+                if key not in TEST_KEYS:
+                    return OnboardingReply("Неизвестный тестовый профиль. Отправьте /twins.")
+                try:
+                    twin_id = select_test_twin(db, onboarding, key)
+                except LookupError:
+                    db.rollback()
+                    return OnboardingReply("Тестовые материалы ещё не загружены. Обратитесь к администратору.")
+                from services.core.decay import compute_state
+                if compute_state(twin_id) == "LOCKED":
+                    return OnboardingReply("Срок этого тестового профиля завершён. Выберите другой через /twins.")
+                return OnboardingReply(f"Выбран тестовый двойник: {TEST_KEYS[key]}. Напишите сообщение. Для переключения — /twins.",
+                                       (("Выбрать двойника", "twins"),))
+            if selected_test_twin(db, user_id) is not None and not action.startswith("/") and action not in {
+                "help", "status", "new", "start", "begin", "continue", "pause", "cancel"}:
+                return None
         if (
             onboarding.twin_id is None
             and onboarding.consent_signed_at is not None
             and onboarding.consent_version != CONSENT_VERSION
         ):
-            onboarding.status = "new"
-            onboarding.step_index = 0
-            onboarding.conversation_text = None
-            onboarding.conversation_approved = 0
+            # Re-consent must not destroy already entered answers or source text.
+            onboarding.previous_status = onboarding.status
+            onboarding.status = "awaiting_consent"
             onboarding.consent_version = None
             onboarding.consent_signed_at = None
-            onboarding.previous_status = None
-            _store_answers(onboarding, {})
+            onboarding.consented_fading_policy_json = None
             db.commit()
+            return _consent_reply(onboarding, db)
         if onboarding.twin_id is None:
             answers = _load_answers(onboarding)
             if "style.greeting" in answers:
@@ -288,7 +337,7 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
                 onboarding.consent_version = None
                 onboarding.consent_signed_at = None
                 db.commit()
-                consent_reply = _consent_reply()
+                consent_reply = _consent_reply(onboarding, db)
                 return OnboardingReply(
                     "Начинаем создание нового двойника. \n\n"
                     + consent_reply.text,
@@ -297,7 +346,7 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
             if onboarding.status in ("new", "cancelled", "awaiting_consent"):
                 onboarding.status = "awaiting_consent"
                 db.commit()
-                return _consent_reply()
+                return _consent_reply(onboarding, db)
             return OnboardingReply(
                 "Сначала завершите текущую анкету командой /continue или отмените её командой /cancel."
             )
@@ -341,7 +390,7 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
             if onboarding.consent_signed_at is None:
                 onboarding.status = "awaiting_consent"
                 db.commit()
-                return _consent_reply()
+                return _consent_reply(onboarding, db)
             if onboarding.status == "paused":
                 return OnboardingReply("Черновик сохранён. Чтобы продолжить, отправьте /continue.")
             return _stage_reply(onboarding)
@@ -411,15 +460,25 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
         if onboarding.status == "new" or onboarding.status == "cancelled":
             onboarding.status = "awaiting_consent"
             db.commit()
-            return _consent_reply()
+            return _consent_reply(onboarding, db)
 
         if onboarding.status == "awaiting_consent":
             if action == "consent_yes":
+                if not onboarding.consented_fading_policy_json:
+                    return _consent_reply(onboarding, db)
+                displayed_policy = json.loads(onboarding.consented_fading_policy_json)
+                validate_policy(displayed_policy)
+                if displayed_policy != load_new_policy():
+                    return _consent_reply(onboarding, db)
                 onboarding.consent_version = CONSENT_VERSION
                 onboarding.consent_signed_at = datetime.now(timezone.utc)
-                onboarding.status = "form"
+                previous = onboarding.previous_status
+                onboarding.previous_status = None
+                onboarding.status = previous if previous in {"awaiting_chat_file_choice", "awaiting_chat_file", "awaiting_profile_creation"} else "form"
+                if onboarding.status == "form" and onboarding.step_index >= len(QUESTIONS):
+                    onboarding.status = "awaiting_chat_file_choice"
                 db.commit()
-                return _question_reply(onboarding)
+                return _stage_reply(onboarding)
             if action in ("consent_no", "cancel"):
                 onboarding.status = "cancelled"
                 db.commit()
@@ -540,6 +599,7 @@ def _activate_profile(db, user_id: str, onboarding: ClientOnboarding) -> Onboard
             answers,
             onboarding.conversation_text if onboarding.conversation_approved else None,
             embedding_factory=_embedding,
+            fading_policy_json=onboarding.consented_fading_policy_json,
         )
     except Exception as error:
         logger.error("Profile creation failed (error_type=%s)", type(error).__name__)
@@ -578,7 +638,14 @@ def _activate_profile(db, user_id: str, onboarding: ClientOnboarding) -> Onboard
 def get_twin_id(user_id: str) -> int | None:
     with SessionLocal() as db:
         onboarding = db.get(ClientOnboarding, user_id)
-        if onboarding is None or onboarding.status != "active":
+        if onboarding is None:
+            return None
+        from services.core.test_twins import selected_test_twin
+        if onboarding.consent_signed_at is not None:
+            test_twin = selected_test_twin(db, user_id)
+            if test_twin is not None:
+                return test_twin
+        if onboarding.status != "active":
             return None
         return onboarding.twin_id
 
@@ -786,13 +853,17 @@ def _create_profile(
     answers: dict[str, str],
     conversation_text: str | None,
     embedding_factory: EmbeddingFactory,
+    fading_policy_json: str | None = None,
 ) -> tuple[int, bool]:
     alias = answers.get("subject.alias", "Цифровой двойник").strip() or "Цифровой двойник"
+    if fading_policy_json is not None:
+        validate_policy(json.loads(fading_policy_json))
     profile = TwinProfile(
         name=alias,
         status="active",
         current_state="ACTIVE",
         activated_at=datetime.now(timezone.utc),
+        fading_policy_json=fading_policy_json,
     )
     db.add(profile)
     db.flush()
