@@ -47,7 +47,9 @@ from services.core.onboarding_service import (
 )
 from services.core.test_twins import (
     TEST_TWINS,
+    TestTwinResetConflict,
     is_test_user_allowed,
+    reset_test_twin,
     select_test_twin,
 )
 
@@ -560,6 +562,31 @@ def choose_test_twin(
     except LookupError as error:
         raise HTTPException(status_code=404, detail={"code": "test_twin_unavailable"}) from error
     twin = db.get(TwinProfile, twin_id)
+    if twin is None:
+        raise HTTPException(status_code=404, detail={"code": "twin_not_found"})
+    return {"twin": _twin_payload(twin, "test")}
+
+
+@app.post("/twins/{twin_id}/reset-test")
+def reset_selected_test_twin(
+    twin_id: int,
+    db: Session = Depends(get_db),
+    authenticated: AuthenticatedAccount = Depends(require_csrf),
+) -> dict[str, object]:
+    onboarding = _require_consent(authenticated.account, db)
+    _owned_profile(db, authenticated.account, twin_id)
+    try:
+        new_id = reset_test_twin(db, onboarding, twin_id)
+    except TestTwinResetConflict as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"code": "test_twin_reset_conflict"}) from error
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(status_code=403, detail={"code": "test_twin_forbidden"}) from error
+    except LookupError as error:
+        db.rollback()
+        raise HTTPException(status_code=404, detail={"code": "test_twin_unavailable"}) from error
+    twin = db.get(TwinProfile, new_id)
     if twin is None:
         raise HTTPException(status_code=404, detail={"code": "twin_not_found"})
     return {"twin": _twin_payload(twin, "test")}

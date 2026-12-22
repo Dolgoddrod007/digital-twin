@@ -33,7 +33,11 @@ def selected_test_twin(db, user_id: str) -> int | None:
     )).scalar_one_or_none()
 
 
-def select_test_twin(db, onboarding: ClientOnboarding, key: str) -> int:
+class TestTwinResetConflict(ValueError):
+    """The selected copy changed since the reset was requested."""
+
+
+def select_test_twin(db, onboarding: ClientOnboarding, key: str, *, reset_expected_id: int | None = None) -> int:
     if not is_test_user_allowed(onboarding.user_id) or key not in TEST_KEYS:
         raise ValueError("Тестовый профиль недоступен")
     if onboarding.consent_signed_at is None:
@@ -48,7 +52,9 @@ def select_test_twin(db, onboarding: ClientOnboarding, key: str) -> int:
     binding = db.execute(select(TestTwinBinding).where(
         TestTwinBinding.user_id == onboarding.user_id,
         TestTwinBinding.template_key == key)).scalar_one_or_none()
-    if binding is None:
+    if reset_expected_id is not None and (binding is None or binding.twin_id != reset_expected_id):
+        raise TestTwinResetConflict("Тестовый профиль уже изменился")
+    if binding is None or reset_expected_id is not None:
         original = db.get(TwinProfile, template.twin_id)
         if original is None or original.status != "test_template":
             raise LookupError("Шаблон тестового профиля недоступен")
@@ -68,8 +74,23 @@ def select_test_twin(db, onboarding: ClientOnboarding, key: str) -> int:
                               embedding_model=memory.embedding_model, source_type=memory.source_type,
                               source_author=memory.source_author, source_date=memory.source_date,
                               trigger_topics=memory.trigger_topics))
-        binding = TestTwinBinding(user_id=onboarding.user_id, template_key=key, twin_id=profile.id)
-        db.add(binding)
+        if binding is None:
+            binding = TestTwinBinding(user_id=onboarding.user_id, template_key=key, twin_id=profile.id)
+            db.add(binding)
+        else:
+            old_profile = db.get(TwinProfile, binding.twin_id)
+            if old_profile:
+                old_profile.status = "archived"
+                old_profile.current_state = "LOCKED"
+                old_profile.availability_effective = 0.0
+            channel, recipient = onboarding.user_id.split(":", 1)
+            channel = "telegram" if channel == "tg" else channel
+            db.execute(update(OutboxMessage).where(
+                OutboxMessage.twin_id == binding.twin_id, OutboxMessage.channel == channel,
+                OutboxMessage.recipient_id == recipient, OutboxMessage.status == "pending",
+                OutboxMessage.is_crisis.is_(False),
+            ).values(status="cancelled", last_error="test_profile_reset"))
+            binding.twin_id = profile.id
         db.flush()
     previous_id = selected_test_twin(db, onboarding.user_id) or onboarding.twin_id
     if previous_id and previous_id != binding.twin_id:
@@ -87,6 +108,22 @@ def select_test_twin(db, onboarding: ClientOnboarding, key: str) -> int:
     selection.template_key = key
     db.commit()
     return binding.twin_id
+
+
+def reset_test_twin(db, onboarding: ClientOnboarding, twin_id: int) -> int:
+    """Replace only this account's test copy; retain old data inaccessible to chat."""
+    if not is_test_user_allowed(onboarding.user_id) or onboarding.consent_signed_at is None:
+        raise ValueError("Тестовый профиль недоступен")
+    # Serialize selection and reset for this account, including competing clicks.
+    db.execute(select(ClientOnboarding.user_id).where(
+        ClientOnboarding.user_id == onboarding.user_id).with_for_update()).scalar_one()
+    binding = db.execute(select(TestTwinBinding).where(
+        TestTwinBinding.user_id == onboarding.user_id,
+        TestTwinBinding.twin_id == twin_id,
+    )).scalar_one_or_none()
+    if binding is None:
+        raise TestTwinResetConflict("Тестовый профиль уже изменился или недоступен")
+    return select_test_twin(db, onboarding, binding.template_key, reset_expected_id=twin_id)
 
 
 def clear_selection(db, user_id: str) -> None:

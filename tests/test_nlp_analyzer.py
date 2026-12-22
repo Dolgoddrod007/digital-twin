@@ -4,10 +4,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
-from services.core.nlp_analyzer import SemanticAnalysis, analyze_semantics
+from services.core.nlp_analyzer import SemanticAnalysis, analyze_semantics, classify_response_intent
 from services.core.grief_analyzer import analyze_message, classify_safety_level
 from services.core.fading_metrics import orientation_stats
-from services.core.chat_service import _can_use_emotional_acknowledgement
 from services.core.natasha_features import NatashaFeatures, extract_natasha_features
 
 
@@ -21,6 +20,19 @@ class NlpTests(unittest.TestCase):
         self.assertFalse(analyze_semantics("текст", client=client).emotional_only)
         client.chat.return_value = {"message": {"content": "not json"}}
         self.assertIsNone(analyze_semantics("текст", client=client).orientation)
+
+    def test_response_intent_keeps_emotional_and_factual_needs_separate(self):
+        client = MagicMock()
+        for value, expected in (({"emotional": True, "requires_fact": False}, "emotional"),
+                                ({"emotional": True, "requires_fact": True}, "mixed"),
+                                ({"emotional": False, "requires_fact": True}, "factual"),
+                                ({"emotional": False, "requires_fact": False}, "other")):
+            client.chat.return_value = {"message": {"content": json.dumps(value)}}
+            self.assertEqual(classify_response_intent("Пример", client=client), expected)
+        client.chat.return_value = {"message": {"content": '{"emotional": true}'}}
+        self.assertIsNone(classify_response_intent("Пример", client=client))
+        client.chat.side_effect = ConnectionError("synthetic")
+        self.assertIsNone(classify_response_intent("Пример", client=client))
 
     def test_safety_rules_are_not_overridden_by_semantics(self):
         self.assertEqual(classify_safety_level("Я хочу убить себя сейчас"), "current")
@@ -39,11 +51,6 @@ class NlpTests(unittest.TestCase):
         self.assertEqual(stats.transitions, 2)
         self.assertEqual(stats.comparable_pairs, 2)
         self.assertIsNone(orientation_stats([]).lo_share)
-
-    def test_emotional_fallback_excludes_mixed_fact_request(self):
-        self.assertTrue(_can_use_emotional_acknowledgement("Скучаю и люблю тебя"))
-        self.assertFalse(_can_use_emotional_acknowledgement("Скучаю и помнишь как мы ездили в Сочи"))
-        self.assertFalse(_can_use_emotional_acknowledgement("Скучаю. Кем работал мой отец?"))
 
     def test_analysis_passes_linguistic_hints_without_changing_safety_rules(self):
         features = NatashaFeatures(("я", "не", "бояться"), ("бояться",))

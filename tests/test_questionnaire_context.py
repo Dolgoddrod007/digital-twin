@@ -248,7 +248,7 @@ class QuestionnaireContextTests(unittest.TestCase):
         client = MagicMock()
         client.chat.side_effect = [{"message": {"content": "Мы ездили в Париж?"}}] * 3
         answer = _generate_clarification(client, [{"role": "user", "content": "Где мы были?"}], "Где мы были?", "")
-        self.assertEqual(answer, "Не могу уверенно ответить.")
+        self.assertEqual(answer, "Сейчас не удалось подготовить ответ. Попробуй позже.")
         self.assertNotIn("Париж", answer)
 
     def test_verifier_failure_is_not_treated_as_missing_personal_fact(self):
@@ -419,6 +419,43 @@ class QuestionnaireContextTests(unittest.TestCase):
               patch("services.core.chat_service._retry_grounded_answer", return_value="Рад тебя слышать.") as retry):
             self.assertEqual(chat(question, 1, "synthetic-user"), "Рад тебя слышать.")
         retry.assert_called_once()
+    def test_rejected_emotional_turn_is_reclassified_without_skipping_fact_check(self):
+        context = MagicMock()
+        context.__enter__.return_value.get.return_value.availability_effective = 1.0
+        context.__enter__.return_value.get.return_value.fading_policy_json = None
+        analysis = MagicMock(safety_level="none", orientation=None, emotional_only=False)
+        question = "Я злилась. Это делает меня плохим человеком?"
+        messages = [{"role": "system", "content": "Стиль: спокойно"},
+                    {"role": "user", "content": question}]
+        client = MagicMock()
+        client.chat.return_value = {"message": {"content": "Неподтверждённый ответ."}}
+        with (patch("services.core.chat_service.SessionLocal", return_value=context),
+              patch("services.core.chat_service.compute_state", return_value="ACTIVE"),
+              patch("services.core.chat_service._load_chat_history", return_value=[]),
+              patch("services.core.chat_service._previous_crisis_score", return_value=0),
+              patch("services.core.chat_service.analyze_message", return_value=analysis),
+              patch("services.core.chat_service.retrieve", return_value=RetrievalResult(memories=(), limitation=None)),
+              patch("services.core.chat_service._load_source_text", return_value=None),
+              patch("services.core.chat_service.build_system_prompt", return_value="system"),
+              patch("services.core.chat_service.fading_steering", return_value=None),
+              patch("services.core.chat_service._build_context_messages", return_value=messages),
+              patch("services.core.chat_service.get_ollama_client", return_value=client),
+              patch("services.core.chat_service._check_grounded_answer", return_value=False) as factual,
+              patch("services.core.nlp_analyzer.classify_response_intent", return_value="emotional") as classify,
+              patch("services.core.chat_service._retry_grounded_answer", return_value="Нет, злиться иногда нормально.") as retry):
+            result = chat(question, 1, "synthetic-user")
+        self.assertEqual(result, "Нет, злиться иногда нормально.")
+        factual.assert_called_once()
+        classify.assert_called_once()
+        self.assertTrue(retry.call_args.kwargs["emotional_only"])
+
+    def test_anaphoric_search_uses_prior_user_context(self):
+        history = [{"role": "user", "content": "Расскажи о соседском коте."},
+                   {"role": "assistant", "content": "Я не уверен в подробностях."}]
+        query = prepare_search_query("А что тебя в нём забавляло?", history)
+        self.assertIn("соседском коте", query)
+        self.assertNotIn("не уверен", query)
+
     def test_irrelevant_answer_is_retried_and_skill_task_does_not_skip_check(self):
         context = MagicMock()
         context.__enter__.return_value.get.return_value.availability_effective = 1.0
@@ -484,12 +521,13 @@ class QuestionnaireContextTests(unittest.TestCase):
               patch("services.core.chat_service.get_ollama_client", return_value=client),
               patch("services.core.chat_service._check_grounded_answer", return_value=False) as verify,
               patch("services.core.chat_service._retry_grounded_answer", return_value=None),
-              patch("services.core.chat_service._generate_clarification", return_value="Не могу уверенно ответить.")):
+              patch("services.core.chat_service._generate_clarification", return_value="Сейчас не удалось подготовить ответ. Попробуй позже.")):
             result = chat(question, 1, "synthetic-user")
         retrieve.assert_called_once()
         verify.assert_called_once()
-        self.assertEqual(result, "Спасибо за твои слова.")
+        self.assertEqual(result, "Сейчас не удалось подготовить ответ. Попробуй позже.")
         self.assertNotIn("Париже", result)
+        self.assertNotIn("?", result)
 
 if __name__ == "__main__":
     unittest.main()

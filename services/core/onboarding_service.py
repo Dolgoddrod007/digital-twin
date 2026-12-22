@@ -255,10 +255,12 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
     action = _action(text)
     with SessionLocal() as db:
         onboarding = _get_or_create_session(db, user_id, channel)
-        from services.core.test_twins import (TEST_KEYS, TEST_TWINS, clear_selection,
-                                              is_test_user_allowed, select_test_twin, selected_test_twin)
+        from services.core.test_twins import (TEST_KEYS, TEST_TWINS, TestTwinResetConflict,
+                                              clear_selection, is_test_user_allowed, reset_test_twin,
+                                              select_test_twin, selected_test_twin)
         test_allowed = is_test_user_allowed(user_id)
-        test_action = action == "twins" or action == "test_own" or action.startswith("test_select_")
+        test_action = (action in {"twins", "test_own", "reset_twin", "reset_cancel"}
+                       or action.startswith(("test_select_", "reset_test_confirm_")))
         if test_action and not test_allowed:
             return OnboardingReply("Тестовое меню недоступно для этого аккаунта.")
         if test_action and onboarding.consent_signed_at is None:
@@ -272,6 +274,34 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
                 return OnboardingReply(
                     "Выберите тестового двойника. Для каждого профиля сохраняется отдельная история; "
                     "срок работы — до 7 суток с первого выбора. Чтобы переключиться, отправьте /twins.", buttons)
+            if action == "reset_twin":
+                current_id = selected_test_twin(db, user_id)
+                if current_id is None:
+                    return OnboardingReply("Сначала выберите тестового двойника через /twins.")
+                return OnboardingReply(
+                    "Начать заново с выбранным тестовым двойником? Создастся новая история и начнётся новый срок до 7 суток. "
+                    "Прежняя история сохранится в базе, но не будет доступна в этом диалоге.",
+                    (("Начать заново", f"reset_test_confirm_{current_id}"),
+                     ("Отмена", "reset_cancel")),
+                )
+            if action == "reset_cancel":
+                return OnboardingReply("Сброс отменён. Можете продолжить диалог.")
+            if action.startswith("reset_test_confirm_"):
+                value = action.removeprefix("reset_test_confirm_")
+                if not value.isascii() or not value.isdigit():
+                    return OnboardingReply("Не удалось определить профиль. Отправьте /reset_twin ещё раз.")
+                current_id = int(value)
+                if selected_test_twin(db, user_id) != current_id:
+                    return OnboardingReply("Выбранный профиль изменился. Отправьте /reset_twin ещё раз.")
+                try:
+                    reset_test_twin(db, onboarding, current_id)
+                except TestTwinResetConflict:
+                    db.rollback()
+                    return OnboardingReply("Профиль уже изменился. Отправьте /twins и выберите двойника.")
+                except LookupError:
+                    db.rollback()
+                    return OnboardingReply("Тестовые материалы недоступны. Обратитесь к администратору.")
+                return OnboardingReply("Создан новый диалог с выбранным двойником. Срок начался заново.")
             if action == "test_own":
                 if onboarding.twin_id is None:
                     return OnboardingReply("Собственный профиль ещё не создан. Выберите тестовый профиль через /twins.")
@@ -398,7 +428,8 @@ def handle_message(user_id: str, channel: str, text: str) -> OnboardingReply | N
         if action == "help":
             return OnboardingReply(
                 "Команды: /start — начать; /continue — продолжить; /pause — сохранить черновик; "
-                "/cancel — удалить незавершённый черновик; /new — создать новый профиль."
+                "/cancel — удалить незавершённый черновик; /new — создать новый профиль; "
+                "/reset_twin — начать заново с выбранным тестовым двойником."
             )
 
         if action == "status":

@@ -135,6 +135,7 @@ function userMessageFor(code: string, status: number): string {
     operation_not_completed: 'Запрос уже принят, но еще не завершен. Обновите историю перед новой отправкой.',
     operation_key_conflict: 'Ключ запроса уже использован для другого сообщения.',
     csrf_failed: 'Сессия устарела. Обновите страницу и войдите снова.',
+    test_twin_reset_conflict: 'Профиль уже изменился. Обновите список диалогов.',
   }
   return messages[code] ?? (status >= 500 ? 'Сервис временно недоступен.' : 'Не удалось выполнить запрос.')
 }
@@ -174,6 +175,7 @@ function App() {
   const [historyBefore, setHistoryBefore] = useState<Record<number, number | null>>({})
   const [historyHasMore, setHistoryHasMore] = useState<Record<number, boolean>>({})
   const [loadingHistory, setLoadingHistory] = useState(false)
+  const [resetBusy, setResetBusy] = useState(false)
   const [sendingTwinId, setSendingTwinId] = useState<number | null>(null)
   const [draft, setDraft] = useState('')
   const [pendingSend, setPendingSend] = useState<{
@@ -379,6 +381,27 @@ function App() {
     }
   }
 
+  async function resetSelectedTestTwin(): Promise<void> {
+    if (!selectedTwin || selectedTwin.kind !== 'test' || resetBusy || sendingTwinId !== null || pendingSend !== null) return
+    const accepted = window.confirm(
+      'Начать заново с этим двойником? Создастся новая история и начнётся новый срок до 7 суток. ' +
+      'Прежняя история сохранится в базе, но не будет доступна в этом диалоге.',
+    )
+    if (!accepted) return
+    setResetBusy(true)
+    setError('')
+    try {
+      const result = await api<{ twin: Twin }>(`/twins/${selectedTwin.id}/reset-test`, { method: 'POST' })
+      setMessages((current) => ({ ...current, [result.twin.id]: [] }))
+      await openChat(result.twin)
+      await fetchTwins()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось начать диалог заново.')
+    } finally {
+      setResetBusy(false)
+    }
+  }
+
   async function loadMessages(twinId: number, beforeId?: number): Promise<void> {
     setLoadingHistory(true)
     try {
@@ -451,7 +474,7 @@ function App() {
 
   async function submitMessage(event?: FormEvent<HTMLFormElement>): Promise<void> {
     event?.preventDefault()
-    if (!selectedTwin || !draft.trim() || sendingTwinId !== null) return
+    if (!selectedTwin || !draft.trim() || resetBusy || sendingTwinId !== null) return
     const operation = {
       twinId: selectedTwin.id,
       text: draft.trim(),
@@ -844,7 +867,7 @@ function App() {
       {screen === 'chat' && selectedTwin && (
         <section className="chat-layout">
           <div className="chat-header">
-            <button type="button" className="back-button" onClick={() => void loadTwinsAndClearSelection()}>
+            <button type="button" className="back-button" disabled={resetBusy} onClick={() => void loadTwinsAndClearSelection()}>
               <span aria-hidden="true">←</span> Все диалоги
             </button>
             <div className="chat-person">
@@ -861,6 +884,16 @@ function App() {
           <div className="chat-intro">
             <span aria-hidden="true">✦</span>
             Вы общаетесь с цифровым образом. Его ответы могут быть неточными.
+            {selectedTwin.kind === 'test' && (
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={resetBusy || sendingTwinId !== null || pendingSend !== null}
+                onClick={() => void resetSelectedTestTwin()}
+              >
+                {resetBusy ? 'Создаём диалог…' : 'Начать заново'}
+              </button>
+            )}
           </div>
           <div className="message-list" aria-live="polite" aria-label={`История диалога с ${selectedTwin.name}`}>
             {historyHasMore[selectedTwin.id] && (
@@ -931,12 +964,12 @@ function App() {
                   maxLength={10_000}
                   onChange={(event) => setDraft(event.target.value)}
                   onKeyDown={onComposerKeyDown}
-                  disabled={sendingTwinId !== null || pendingSend !== null}
+                  disabled={resetBusy || sendingTwinId !== null || pendingSend !== null}
                 />
                 <button
                   className="send-button"
                   type="submit"
-                  disabled={!draft.trim() || sendingTwinId !== null || pendingSend !== null}
+                  disabled={!draft.trim() || resetBusy || sendingTwinId !== null || pendingSend !== null}
                   aria-label="Отправить сообщение"
                 >
                   <span aria-hidden="true">↑</span>
